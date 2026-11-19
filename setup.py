@@ -22,9 +22,8 @@ setup(
     long_description_content_type="text/markdown",
     long_description=long_description,
     url="https://github.com/Patrick762/bluetti-bt-lib",
-    packages=find_packages(),
+    packages=find_packages(exclude=["tests", "tests.*"]),
     install_requires=[
-        "async_timeout",
         "bleak",
         "bleak_retry_connector",
         "crcmod",
@@ -42,9 +41,11 @@ setup(
             "bluetti-parse = bluetti_bt_lib.scripts.bluetti_parse:start",
         ],
     },
+    license="MIT",
     classifiers=[
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",
         "Programming Language :: Python :: 3",
+        "License :: OSI Approved :: MIT License",
     ],
 )
