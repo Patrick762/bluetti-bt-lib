@@ -52,6 +52,7 @@ Added and mostly validated by contributors (some are moved here from the HA Inte
 |PR30V2     |@gentoo90                                                                              |✅                   |✅             |✅             |✅             |✅             |
 |PR100V2    |shares PR30V2 register layout (pending validation)                                     |✅                   |✅             |✅             |✅             |✅             |
 |EL10       |[sidieje](https://github.com/sidieje)                                                  |✅                   |✅             |✅             |✅             |✅             |
+|E200V2     |[@brunosccosta](https://github.com/brunosccosta), [@ouaibe](https://github.com/ouaibe) |✅                   |✅             |✅             |✅             |✅             |
 
 ## Controls
 
