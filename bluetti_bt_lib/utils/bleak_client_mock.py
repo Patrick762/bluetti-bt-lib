@@ -6,6 +6,7 @@ import sys
 from typing import Awaitable, Callable, List, Union
 import uuid
 from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.exc import BleakError
 import crcmod
 
 if sys.version_info < (3, 12):
@@ -50,6 +51,11 @@ class BleakClientMock:
     def __init__(self, packs_max: int = 0):
         self._bytemap: bytearray = bytearray(40000)
         self.packs: List[bytearray] = [bytearray() for _ in range(packs_max)]
+        self.is_connected = False
+        self.connect_count = 0
+        self.disconnect_count = 0
+        self.fail_writes = 0
+        """Number of upcoming writes that will raise a BleakError"""
 
     def add_r_int(self, register: int, value: int):
         real = register * 2
@@ -86,8 +92,14 @@ class BleakClientMock:
     ) -> None:
         return
 
+    async def connect(self) -> None:
+        self.is_connected = True
+        self.connect_count += 1
+
     async def disconnect(self) -> None:
-        return
+        if self.is_connected:
+            self.disconnect_count += 1
+        self.is_connected = False
 
     async def write_gatt_char(
         self,
@@ -95,6 +107,10 @@ class BleakClientMock:
         data: Buffer,
         response: bool = None,
     ) -> None:
+        if self.fail_writes > 0:
+            self.fail_writes -= 1
+            raise BleakError("Mocked write error")
+
         cmd = struct.unpack_from("!HHHH", data)
         content = await self._get_register(cmd[1], cmd[2])
         await self._callback(char_specifier, content)

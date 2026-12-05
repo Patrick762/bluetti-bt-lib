@@ -4,7 +4,11 @@ import async_timeout
 from typing import Any, Callable, List, cast
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
-from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from bleak_retry_connector import (
+    BleakClientWithServiceCache,
+    close_stale_connections_by_address,
+    establish_connection,
+)
 
 from .encryption import BluettiEncryption, Message, MessageType, AES_BLOCK_SIZE
 from ..base_devices import BluettiDevice
@@ -14,9 +18,20 @@ from ..utils.privacy import mac_loggable
 
 
 class DeviceReaderConfig:
-    def __init__(self, timeout: int = 60, use_encryption: bool = False):
+    def __init__(
+        self,
+        timeout: int = 60,
+        use_encryption: bool = False,
+        persistent_connection: bool = False,
+    ):
         self.timeout = timeout
         self.use_encryption = use_encryption
+        self.persistent_connection = persistent_connection
+        """Keep the connection open between reads.
+
+        The powerstation accepts only one connection, so the Bluetti app
+        can not connect over bluetooth while it is kept.
+        """
 
 
 class DeviceReader:
@@ -51,6 +66,7 @@ class DeviceReader:
         self.notify_future: asyncio.Future[Any] | None = None
         self.encryption = BluettiEncryption()
         self.encrypted_buffer = bytearray()
+        self.command_errors = 0
 
     async def read(
         self, only_registers: List[ReadableRegisters] | None = None, raw: bool = False
@@ -68,103 +84,34 @@ class DeviceReader:
         self.logger.debug("Reading device registers")
 
         async with self.polling_lock:
+            keep_connection = False
+
             try:
                 async with async_timeout.timeout(self.config.timeout):
-                    self.logger.debug("Searching for device")
+                    # Only a persistent connection is still open at this point
+                    reused = self.client is not None and self.client.is_connected
 
-                    if self.ble_client:
-                        self.device = None
-                    else:
-                        self.device = await BleakScanner.find_device_by_address(
-                            self.mac, timeout=5
+                    if reused:
+                        self.logger.debug("Reusing connection")
+                    elif not await self._connect():
+                        return None
+
+                    parsed_data = await self._read_registers(
+                        registers, pack_registers, raw
+                    )
+
+                    if reused and self.command_errors > 0:
+                        # The kept connection stopped answering, try once on a new one
+                        self.logger.debug("Kept connection failed, reconnecting")
+                        if not await self._connect():
+                            return None
+                        parsed_data = await self._read_registers(
+                            registers, pack_registers, raw
                         )
 
-                        if self.device is None:
-                            self.logger.error("Device not found")
-                            return
-
-                    self.logger.debug("Connecting to device")
-
-                    if self.ble_client:
-                        self.client = self.ble_client
-                    else:
-                        self.client = await establish_connection(
-                            BleakClientWithServiceCache,
-                            self.device,
-                            self.device.name or "Unknown Device",
-                            max_attempts=10,
-                        )
-
-                    self.logger.debug("Connected to device")
-
-                    if not self.has_notifier:
-                        await self.client.start_notify(
-                            NOTIFY_UUID, self._notification_handler
-                        )
-                        self.has_notifier = True
-
-                    self.logger.debug("Notification handler setup complete")
-
-                    while (
-                        self.config.use_encryption
-                        and not self.encryption.is_ready_for_commands
-                    ):
-                        await asyncio.sleep(5)
-                        self.logger.debug("Encryption handshake not finished yet")
-
-                    for register in registers:
-                        body = register.parse_response(
-                            await self._async_send_command(register)
-                        )
-
-                        self.logger.debug("Raw data: %s", body)
-
-                        if raw:
-                            d = {}
-                            d[register.starting_address] = body
-                            parsed_data.update(d)
-                            continue
-
-                        parsed = self.bluetti_device.parse(
-                            register.starting_address, body
-                        )
-
-                        self.logger.debug("Parsed data: %s", parsed)
-
-                        parsed_data.update(parsed)
-
-                    for pack in range(1, self.bluetti_device.max_packs + 1):
-                        body = register.parse_response(
-                            await self._async_send_command(
-                                self.bluetti_device.get_pack_selector(pack),
-                            )
-                        )
-
-                        # We need to wait for the powerstation to populate all registers
-                        await asyncio.sleep(3)
-
-                        for register in pack_registers:
-                            body = register.parse_response(
-                                await self._async_send_command(register)
-                            )
-
-                            self.logger.debug("Raw data: %s", body)
-
-                            if raw:
-                                d = {}
-                                d[register.starting_address] = body
-                                parsed_data.update(d)
-                                continue
-
-                            parsed = self.bluetti_device.parse(
-                                register.starting_address,
-                                body,
-                                pack_num=pack,
-                            )
-
-                            self.logger.debug("Parsed data: %s", parsed)
-
-                            parsed_data.update(parsed)
+                    keep_connection = (
+                        self.config.persistent_connection and self.command_errors == 0
+                    )
 
             except TimeoutError:
                 self.logger.warning("Timeout")
@@ -176,27 +123,147 @@ class DeviceReader:
                 self.logger.warning("Unknown error %s", err)
                 return None
             finally:
-                if self.has_notifier:
-                    try:
-                        await self.client.stop_notify(NOTIFY_UUID)
-                        self.logger.debug("Stopped notifier")
-                    except:
-                        # Ignore errors here
-                        pass
-                    self.has_notifier = False
-                if self.client:
-                    await self.client.disconnect()
-                    self.logger.debug("Disconnected from device")
-
-            # Reset Encryption keys
-            self.encryption.reset()
-            self.encrypted_buffer.clear()
+                if not keep_connection:
+                    await self._disconnect()
 
             # Check if dict is empty
             if not parsed_data:
                 return None
 
             return parsed_data
+
+    async def disconnect(self):
+        """Close a persistent connection. The next read opens a new one."""
+        async with self.polling_lock:
+            await self._disconnect()
+
+    async def _connect(self) -> bool:
+        """Open a new connection. Returns False if the device was not found."""
+        await self._disconnect()
+
+        self.logger.debug("Searching for device")
+
+        if self.ble_client:
+            self.device = None
+        else:
+            if self.config.persistent_connection:
+                # A connection kept by a previous process (e.g. before a restart)
+                # stops the device from advertising, so it would not be found
+                await close_stale_connections_by_address(self.mac)
+
+            self.device = await BleakScanner.find_device_by_address(self.mac, timeout=5)
+
+            if self.device is None:
+                self.logger.error("Device not found")
+                return False
+
+        self.logger.debug("Connecting to device")
+
+        if self.ble_client:
+            self.client = self.ble_client
+            if not self.client.is_connected:
+                await self.client.connect()
+        else:
+            self.client = await establish_connection(
+                BleakClientWithServiceCache,
+                self.device,
+                self.device.name or "Unknown Device",
+                max_attempts=10,
+            )
+
+        self.logger.debug("Connected to device")
+
+        await self.client.start_notify(NOTIFY_UUID, self._notification_handler)
+        self.has_notifier = True
+
+        self.logger.debug("Notification handler setup complete")
+
+        while self.config.use_encryption and not self.encryption.is_ready_for_commands:
+            await asyncio.sleep(5)
+            self.logger.debug("Encryption handshake not finished yet")
+
+        return True
+
+    async def _disconnect(self):
+        if self.client is not None:
+            if self.has_notifier:
+                try:
+                    await self.client.stop_notify(NOTIFY_UUID)
+                    self.logger.debug("Stopped notifier")
+                except Exception:
+                    # Ignore errors here
+                    pass
+            try:
+                await self.client.disconnect()
+                self.logger.debug("Disconnected from device")
+            except Exception as err:
+                self.logger.debug("Error while disconnecting: %s", err)
+
+        self.has_notifier = False
+        self.client = None
+
+        # Reset Encryption keys
+        self.encryption.reset()
+        self.encrypted_buffer.clear()
+
+    async def _read_registers(
+        self,
+        registers: List[ReadableRegisters],
+        pack_registers: List[ReadableRegisters],
+        raw: bool,
+    ) -> dict:
+        parsed_data: dict = {}
+        self.command_errors = 0
+
+        for register in registers:
+            body = register.parse_response(await self._async_send_command(register))
+
+            self.logger.debug("Raw data: %s", body)
+
+            if raw:
+                d = {}
+                d[register.starting_address] = body
+                parsed_data.update(d)
+                continue
+
+            parsed = self.bluetti_device.parse(register.starting_address, body)
+
+            self.logger.debug("Parsed data: %s", parsed)
+
+            parsed_data.update(parsed)
+
+        for pack in range(1, self.bluetti_device.max_packs + 1):
+            body = register.parse_response(
+                await self._async_send_command(
+                    self.bluetti_device.get_pack_selector(pack),
+                )
+            )
+
+            # We need to wait for the powerstation to populate all registers
+            await asyncio.sleep(3)
+
+            for register in pack_registers:
+                body = register.parse_response(await self._async_send_command(register))
+
+                self.logger.debug("Raw data: %s", body)
+
+                if raw:
+                    d = {}
+                    d[register.starting_address] = body
+                    parsed_data.update(d)
+                    continue
+
+                parsed = self.bluetti_device.parse(
+                    register.starting_address,
+                    body,
+                    pack_num=pack,
+                )
+
+                self.logger.debug("Parsed data: %s", parsed)
+
+                parsed_data.update(parsed)
+
+        return parsed_data
 
     async def _async_send_command(self, registers: DeviceRegister) -> bytes:
         """Send command and return response"""
@@ -210,6 +277,7 @@ class DeviceReader:
         # Encrypt command
         if self.config.use_encryption is True:
             if not self.encryption.is_ready_for_commands:
+                self.command_errors += 1
                 return bytes()
             command_bytes = self.encryption.aes_encrypt(
                 command_bytes, self.encryption.secure_aes_key, None
@@ -227,9 +295,10 @@ class DeviceReader:
             self.logger.debug("Got response")
 
             return cast(bytes, res)
-        except:
+        except Exception:
             self.logger.warning("Error while reading data")
 
+        self.command_errors += 1
         return bytes()
 
     def _calculate_expected_encrypted_length(self, buffer: bytearray) -> int | None:
@@ -331,7 +400,7 @@ class DeviceReader:
         # Save data
         self.notify_response.extend(data)
 
-        if self.notify_future is None:
+        if self.notify_future is None or self.notify_future.done():
             return
 
         self.notify_future.set_result(self.notify_response)
