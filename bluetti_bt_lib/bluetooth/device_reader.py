@@ -4,11 +4,7 @@ import async_timeout
 from typing import Any, Callable, List, cast
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
-from bleak_retry_connector import (
-    BleakClientWithServiceCache,
-    close_stale_connections_by_address,
-    establish_connection,
-)
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from .encryption import BluettiEncryption, Message, MessageType, AES_BLOCK_SIZE
 from ..base_devices import BluettiDevice
@@ -89,9 +85,7 @@ class DeviceReader:
             try:
                 async with async_timeout.timeout(self.config.timeout):
                     # Only a persistent connection is still open at this point
-                    reused = self.client is not None and self.client.is_connected
-
-                    if reused:
+                    if self.client is not None and self.client.is_connected:
                         self.logger.debug("Reusing connection")
                     elif not await self._connect():
                         return None
@@ -99,15 +93,6 @@ class DeviceReader:
                     parsed_data = await self._read_registers(
                         registers, pack_registers, raw
                     )
-
-                    if reused and self.command_errors > 0:
-                        # The kept connection stopped answering, try once on a new one
-                        self.logger.debug("Kept connection failed, reconnecting")
-                        if not await self._connect():
-                            return None
-                        parsed_data = await self._read_registers(
-                            registers, pack_registers, raw
-                        )
 
                     keep_connection = (
                         self.config.persistent_connection and self.command_errors == 0
@@ -119,7 +104,7 @@ class DeviceReader:
             except BleakError as err:
                 self.logger.warning("Bleak error: %s", err)
                 return None
-            except BaseException as err:
+            except Exception as err:
                 self.logger.warning("Unknown error %s", err)
                 return None
             finally:
@@ -146,11 +131,6 @@ class DeviceReader:
         if self.ble_client:
             self.device = None
         else:
-            if self.config.persistent_connection:
-                # A connection kept by a previous process (e.g. before a restart)
-                # stops the device from advertising, so it would not be found
-                await close_stale_connections_by_address(self.mac)
-
             self.device = await BleakScanner.find_device_by_address(self.mac, timeout=5)
 
             if self.device is None:

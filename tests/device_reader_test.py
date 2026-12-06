@@ -117,24 +117,10 @@ class TestDeviceReader(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ble_mock.connect_count, 2)
         self.assertTrue(self.ble_mock.is_connected)
 
-    async def test_persistent_retries_on_stale_session(self):
-        reader = self._persistent_reader()
-
-        await reader.read()
-        # Device no longer answers on the kept session
-        self.ble_mock.fail_writes = 1
-        data = await reader.read()
-
-        self.assertEqual(data.get(FieldName.DEVICE_TYPE.value), "AC300")
-        self.assertEqual(data.get(FieldName.BATTERY_SOC.value), 78)
-        self.assertEqual(self.ble_mock.connect_count, 2)
-        self.assertEqual(self.ble_mock.disconnect_count, 1)
-        self.assertTrue(self.ble_mock.is_connected)
-
     async def test_persistent_closes_after_failed_read(self):
         reader = self._persistent_reader()
 
-        # First read on a new session fails, no retry
+        # A failed read closes the connection
         self.ble_mock.fail_writes = 1
         await reader.read()
 
@@ -147,3 +133,24 @@ class TestDeviceReader(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data.get(FieldName.BATTERY_SOC.value), 78)
         self.assertEqual(self.ble_mock.connect_count, 2)
         self.assertTrue(self.ble_mock.is_connected)
+
+    async def test_persistent_closes_silent_session(self):
+        reader = DeviceReader(
+            "00:11:00:11:00:11",
+            BaseDeviceV1(),
+            asyncio.Future,
+            DeviceReaderConfig(timeout=1, persistent_connection=True),
+            ble_client=self.ble_mock,
+        )
+
+        await reader.read()
+        # Device stops answering on the kept connection
+        self.ble_mock.silent = True
+        self.assertIsNone(await reader.read())
+        self.assertFalse(self.ble_mock.is_connected)
+
+        self.ble_mock.silent = False
+        data = await reader.read()
+
+        self.assertEqual(data.get(FieldName.BATTERY_SOC.value), 78)
+        self.assertEqual(self.ble_mock.connect_count, 2)

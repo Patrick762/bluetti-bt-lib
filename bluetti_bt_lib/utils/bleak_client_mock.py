@@ -56,6 +56,8 @@ class BleakClientMock:
         self.disconnect_count = 0
         self.fail_writes = 0
         """Number of upcoming writes that will raise a BleakError"""
+        self.silent = False
+        """Accept writes but never answer them"""
 
     def add_r_int(self, register: int, value: int):
         real = register * 2
@@ -110,6 +112,9 @@ class BleakClientMock:
         if self.fail_writes > 0:
             self.fail_writes -= 1
             raise BleakError("Mocked write error")
+
+        if self.silent:
+            return
 
         cmd = struct.unpack_from("!HHHH", data)
         content = await self._get_register(cmd[1], cmd[2])
