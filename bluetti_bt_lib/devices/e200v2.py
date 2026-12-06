@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from ..base_devices import BaseDeviceV2
-from ..fields import FieldName, UIntField, DecimalField
+from ..fields import FieldName, UIntField, DecimalField, BoolField
 
 
 class E200V2(BaseDeviceV2):
@@ -19,5 +19,7 @@ class E200V2(BaseDeviceV2):
                 DecimalField(FieldName.AC_OUTPUT_CURRENT, 1432, 1),
                 DecimalField(FieldName.AC_OUTPUT_FREQUENCY, 1470, 1),
                 DecimalField(FieldName.AC_OUTPUT_VOLTAGE, 1511, 1),
+                BoolField(FieldName.AC_OUTPUT_ON, 2011),
+                BoolField(FieldName.DC_OUTPUT_ON, 2012),
             ],
         )
