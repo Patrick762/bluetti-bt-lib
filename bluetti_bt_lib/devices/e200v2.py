@@ -17,7 +17,7 @@ class E200V2(BaseDeviceV2):
                 DecimalField(FieldName.AC_INPUT_VOLTAGE, 1314, 1),
                 DecimalField(FieldName.AC_INPUT_CURRENT, 1315, 1),
                 DecimalField(FieldName.AC_OUTPUT_CURRENT, 1432, 1),
-                DecimalField(FieldName.AC_OUTPUT_FREQUENCY, 1470, 1),
+                DecimalField(FieldName.AC_OUTPUT_FREQUENCY, 1500, 1),
                 DecimalField(FieldName.AC_OUTPUT_VOLTAGE, 1511, 1),
                 BoolField(FieldName.AC_OUTPUT_ON, 2011),
                 BoolField(FieldName.DC_OUTPUT_ON, 2012),
